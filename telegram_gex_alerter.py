@@ -30,7 +30,7 @@ MIN_WHALE_PREMIUM = 5000000.0
 MIN_CONTRACT_PRICE = 1.00
 MAX_CONTRACT_PRICE = 5.00
 MIN_RUNWAY_PCT = 1.5
-CHECK_INTERVAL_SECONDS = 60
+CHECK_INTERVAL_SECONDS = 180
 WIN_THRESHOLD_PCT = 40.0
 SILENT_TARGET_HITS = False
 
@@ -417,12 +417,17 @@ class MegaWhaleAlerter:
         ticker = yf.Ticker(ticker_symbol)
         history = ticker.history(period="1d")
         if history.empty:
-            add_scan_log(ticker_symbol, "QUIET", "No price data returned")
+            with STATE_LOCK:
+                LIVE_STATE["last_updated"] = datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
+            add_scan_log(ticker_symbol, "FILTERED", "No price data (Yahoo rate limit / 429)")
             return
         spot = float(history['Close'].iloc[-1])
 
         expirations = ticker.options
         if not expirations:
+            with STATE_LOCK:
+                LIVE_STATE["last_updated"] = datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
+            add_scan_log(ticker_symbol, "FILTERED", "No options returned (Yahoo rate limit / 429)")
             return
 
         all_gex_rows = []
@@ -571,8 +576,10 @@ class MegaWhaleAlerter:
                     try:
                         self.scan_ticker(ticker)
                     except Exception as e:
+                        with STATE_LOCK:
+                            LIVE_STATE["last_updated"] = datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
                         add_scan_log(ticker, "FILTERED", f"Scan error: {str(e)[:60]}")
-                    time.sleep(1)
+                    time.sleep(2.5)
                 time.sleep(CHECK_INTERVAL_SECONDS)
             else:
                 time.sleep(30)
