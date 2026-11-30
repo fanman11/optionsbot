@@ -29,7 +29,7 @@ MIN_VOL_OI_RATIO = 40.0
 MIN_WHALE_PREMIUM = 1000000.0
 MAX_CONTRACT_PRICE = 1.00
 MIN_RUNWAY_PCT = 1.0
-CHECK_INTERVAL_SECONDS = 45
+CHECK_INTERVAL_SECONDS = 180
 WIN_THRESHOLD_PCT = 50.0
 SILENT_TARGET_HITS = False
 
@@ -397,7 +397,7 @@ class ZeroDteLottoAlerter:
                         self.scan_ticker(ticker)
                     except Exception as e:
                         print(f"Error scanning 0DTE {ticker}: {e}")
-                    time.sleep(1)
+                    time.sleep(2.5)
                 time.sleep(CHECK_INTERVAL_SECONDS)
             else:
                 time.sleep(30)
