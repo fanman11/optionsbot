@@ -134,6 +134,64 @@ def black_scholes_gamma(S, K, T, r=0.045, sigma=0.25):
     return float(norm.pdf(d1) / (S * sigma * np.sqrt(T)))
 
 
+def compute_odds_and_explain(trade):
+    S = trade['spot']
+    K = trade['strike']
+    T = max(trade.get('T', 1.0 / 365.25), 0.5 / 365.25)
+    iv = trade.get('iv', 0.30)
+    if iv <= 0.01:
+        iv = 0.30
+    r = 0.045
+    opt_type = trade['type']
+    is_call = opt_type == 'CALL'
+
+    exp_move_pct = iv * np.sqrt(T) * 100.0
+    d2 = (np.log(S / K) + (r - 0.5 * iv ** 2) * T) / (iv * np.sqrt(T))
+    prob_itm = (norm.cdf(d2) if is_call else norm.cdf(-d2)) * 100.0
+    prob_itm = min(max(prob_itm, 1.0), 99.0)
+
+    already_itm = (is_call and S >= K) or (not is_call and S <= K)
+    if already_itm:
+        prob_touch_str = "100% (already past strike)"
+        move_str = "0.0% (already there!)"
+        target_note = f"{trade['ticker']} is already past ${K:.2f}, so this bet wins even if it stays steady or moves further."
+    else:
+        prob_touch = min(max(prob_itm * 2.0, prob_itm), 99.0)
+        prob_touch_str = f"~{prob_touch:.0f}%"
+        move_pct = ((K - S) / S) * 100.0
+        move_str = f"{move_pct:+.1f}%"
+        if abs(move_pct) <= exp_move_pct:
+            target_note = f"{trade['ticker']} only needs a <b>{move_str}</b> move to reach ${K:.2f}, which fits inside its normal <b>&plusmn;{exp_move_pct:.1f}%</b> wiggle room."
+        else:
+            target_note = f"{trade['ticker']} needs a big <b>{move_str}</b> move to reach ${K:.2f} (bigger than its normal <b>&plusmn;{exp_move_pct:.1f}%</b> swing)."
+
+    W = trade.get('target_wall', S)
+    d1_w = (np.log(W / K) + (r + 0.5 * iv ** 2) * T) / (iv * np.sqrt(T))
+    d2_w = d1_w - iv * np.sqrt(T)
+    if is_call:
+        est_wall_price = max(W * norm.cdf(d1_w) - K * np.exp(-r * T) * norm.cdf(d2_w), max(W - K, 0.01))
+    else:
+        est_wall_price = max(K * np.exp(-r * T) * norm.cdf(-d2_w) - W * norm.cdf(-d1_w), max(K - W, 0.01))
+    est_gain_pct = ((est_wall_price - trade['price']) / trade['price']) * 100.0 if trade['price'] > 0 else 0.0
+    wall_short = "Call Wall" if is_call else "Put Wall"
+
+    direction = "UP" if is_call else "DOWN"
+    wall_word = "ceiling (Call Wall)" if is_call else "floor (Put Wall)"
+    prem_m = trade['premium'] / 1e6
+
+    return (
+        f"📊 <b>Odds &amp; Move Check:</b>\n"
+        f"• <b>Needs to Move:</b> <b>{move_str}</b> to hit ${K:.2f} (Normal swing: <b>&plusmn;{exp_move_pct:.1f}%</b>)\n"
+        f"• <b>Chance to Touch ${K:.2f}:</b> <b>{prob_touch_str}</b> | <b>Finish ITM:</b> <b>~{prob_itm:.0f}%</b>\n"
+        f"• <b>If It Hits {wall_short} (${W:.2f}) Today:</b> Est. <b>~${est_wall_price:.2f} ({est_gain_pct:+.0f}%)</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━\n"
+        f"💡 <b>Why It Might Move {direction}:</b>\n"
+        f"1. <b>Big Fresh Bet:</b> Someone just spent <b>${prem_m:.2f}M</b> on brand-new bets ({trade['vol_oi']:.0f}x more trades today than existed before) expecting {trade['ticker']} to go {direction.lower()}.\n"
+        f"2. <b>Clear Road Ahead:</b> The next big {wall_word} isn't until <b>${trade['target_wall']:.2f}</b>, so there's <b>{trade['runway_pct']}%</b> of open room before hitting a traffic jam.\n"
+        f"3. <b>Target Size:</b> {target_note}"
+    )
+
+
 def format_expiry(exp_str: str) -> str:
     try:
         exp_dt = datetime.strptime(exp_str, "%Y-%m-%d").date()
@@ -394,11 +452,12 @@ class MegaWhaleAlerter:
         self.alerted_contracts = {}
         self.tracker = PerformanceTracker()
 
-    def evaluate_option_row(self, ticker_symbol, spot, opt_type, row, exp_str):
+    def evaluate_option_row(self, ticker_symbol, spot, opt_type, row, exp_str, T):
         strike = float(row['strike'])
         oi = float(row.get('openInterest', 0) or 0)
         vol = float(row.get('volume', 0) or 0)
         price = float(row.get('lastPrice', 0) or 0)
+        iv = float(row.get('impliedVolatility', 0) or 0)
 
         premium = vol * price * 100
         vol_oi = vol / oi if oi > 0 else 0
@@ -408,8 +467,8 @@ class MegaWhaleAlerter:
 
         return {
             'ticker': ticker_symbol, 'spot': spot, 'type': opt_type, 'strike': strike,
-            'expiry': exp_str, 'vol': vol, 'oi': oi, 'vol_oi': vol_oi, 'price': price,
-            'contract_cost': price * 100, 'premium': premium,
+            'expiry': exp_str, 'T': T, 'iv': iv, 'vol': vol, 'oi': oi, 'vol_oi': vol_oi,
+            'price': price, 'contract_cost': price * 100, 'premium': premium,
             'contract_id': f"{ticker_symbol}_{opt_type[0]}_{strike}_{exp_str}"
         }
 
@@ -463,7 +522,7 @@ class MegaWhaleAlerter:
                             'net_gex': gex_val
                         })
 
-                    trade = self.evaluate_option_row(ticker_symbol, spot, opt_type, row, exp_str)
+                    trade = self.evaluate_option_row(ticker_symbol, spot, opt_type, row, exp_str, T)
                     if trade:
                         candidate_whale_trades.append(trade)
 
@@ -542,6 +601,7 @@ class MegaWhaleAlerter:
         badge = "🟢 BULLISH WHALE" if is_call else "🔴 BEARISH WHALE"
         wall_label = "Call Wall" if is_call else "Put Wall"
         exp_display = format_expiry(trade['expiry'])
+        odds_block = compute_odds_and_explain(trade)
 
         msg = (
             f"<b>🚨 [NEW ENTRY] {badge}: {trade['ticker']}</b>\n"
@@ -555,7 +615,8 @@ class MegaWhaleAlerter:
             f"<b>Runway to {wall_label}:</b> <b>{trade['runway_pct']}%</b> (Target: ${trade['target_wall']:.2f})\n"
             f"<b>Whale Premium:</b> <b>${trade['premium'] / 1e6:.2f} Million</b>\n"
             f"<b>Underlying Spot:</b> ${trade['spot']:.2f}\n"
-            f"━━━━━━━━━━━━━━━━━━━"
+            f"━━━━━━━━━━━━━━━━━━━\n"
+            f"{odds_block}"
         )
         return send_telegram_alert(msg)
 
